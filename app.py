@@ -96,10 +96,12 @@ def can_send_alert(member, alert_type, now):
     last_alerts[alert_type] = now.strftime("%Y-%m-%d %H:%M:%S")
     return True
 
-def push_alert(message_text):
-    if ADMIN_USER_ID and LINE_CHANNEL_ACCESS_TOKEN:
+def push_alert(message_text, target_user_id=None):
+    """優先推播給 QR 碼綁定的 LINE 帳號，未綁定則回退給管理員"""
+    recipient = target_user_id or ADMIN_USER_ID
+    if recipient and LINE_CHANNEL_ACCESS_TOKEN:
         try:
-            line_bot_api.push_message(ADMIN_USER_ID, TextSendMessage(text=message_text))
+            line_bot_api.push_message(recipient, TextSendMessage(text=message_text))
         except Exception as e:
             print(f"推播失敗: {e}")
 
@@ -108,10 +110,10 @@ def push_alert(message_text):
 # ==========================================
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安 V1.0 後端伺服器運作中！（台灣時間）", 200
+    return "聯馨安 V1.0 後端伺服器運作中！（台灣時間・支援 QR 碼多家庭綁定）", 200
 
 # ==========================================
-# 1. 接收 Android App 狀態回報 API（支援長輩/小孩雙模式）
+# 1. 接收 Android App 狀態回報 API（支援長輩/小孩雙模式與 QR 綁定）
 # ==========================================
 @app.route("/report", methods=["POST"])
 def receive_report():
@@ -119,6 +121,7 @@ def receive_report():
     device_id = str(payload.get("device_id", "default_device"))
     name = str(payload.get("name", "家人"))
     mode = payload.get("mode", "elder")  # "elder" 或 "child"
+    owner_user_id = str(payload.get("owner_user_id", "")).strip()
     unlocks = int(payload.get("unlocks", 0))
     screen_minutes = int(payload.get("screen_minutes", 0))
     steps = int(payload.get("steps", 0))
@@ -136,6 +139,7 @@ def receive_report():
             return jsonify({"status": "error", "message": "已達單一家庭帳號最多 5 位成員上限"}), 403
         data["members"][device_id] = {
             "name": name,
+            "owner_user_id": owner_user_id or ADMIN_USER_ID,
             "settings": default_settings(mode),
             "last_report_time": None,
             "last_alerts": {},
@@ -146,6 +150,8 @@ def receive_report():
 
     member = data["members"][device_id]
     member["name"] = name
+    if owner_user_id:
+        member["owner_user_id"] = owner_user_id
     member["last_report_time"] = now.strftime("%Y-%m-%d %H:%M:%S")
     member["battery"] = battery
     member["is_charging"] = is_charging
@@ -166,7 +172,11 @@ def receive_report():
     if device_id not in data["used_trial_devices"]:
         data["used_trial_devices"].append(device_id)
         trial_code = f"LXA-{uuid.uuid4().hex[:6].upper()}"
-        data["referral_codes"][trial_code] = {"owner": ADMIN_USER_ID or "owner", "used_by": None, "paid": False}
+        data["referral_codes"][trial_code] = {
+            "owner": member.get("owner_user_id") or ADMIN_USER_ID or "owner",
+            "used_by": None,
+            "paid": False
+        }
 
     # 檢查免打擾模式或半夜免打擾時段
     alerts = []
@@ -224,7 +234,7 @@ def receive_report():
     save_data(data)
 
     for msg in alerts:
-        push_alert(msg)
+        push_alert(msg, member.get("owner_user_id"))
 
     return jsonify({"status": "ok", "alerts_sent": len(alerts), "new_trial_code": trial_code}), 200
 
@@ -246,7 +256,10 @@ def check_inactivity():
         hours_diff = (now - last_dt).total_seconds() / 3600
         limit = member["settings"].get("inactivity_hours", 48)
         if hours_diff >= limit and can_send_alert(member, "inactivity", now):
-            push_alert(f"🔴【聯馨安・緊急預警】{member['name']} 手機已連續 {int(hours_diff)} 小時無回報，請立刻確認狀況！")
+            push_alert(
+                f"🔴【聯馨安・緊急預警】{member['name']} 手機已連續 {int(hours_diff)} 小時無回報，請立刻確認狀況！",
+                member.get("owner_user_id")
+            )
             sent += 1
 
     save_data(data)
@@ -265,7 +278,8 @@ def confirm_payment():
         data["referral_codes"][code]["paid"] = True
         data["points"]["promo_free_days"] += 10
         save_data(data)
-        push_alert(f"🎉【聯馨安・推廣成功】親友已成為正式付費戶（序號 {code}），已發放 10 天免費天數給你！")
+        owner_id = data["referral_codes"][code].get("owner")
+        push_alert(f"🎉【聯馨安・推廣成功】親友已成為正式付費戶（序號 {code}），已發放 10 天免費天數給你！", owner_id)
         return jsonify({"status": "reward_granted"}), 200
 
     return jsonify({"status": "ignored"}), 200
