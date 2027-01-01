@@ -24,6 +24,10 @@ handler = WebhookHandler(LINE_CHANNEL_SECRET)
 # ==========================================
 DATA_FILE = "lianxinan_v1_data.json"
 
+def get_tw_now():
+    """取得台灣時間 (UTC+8)，避免 Render 預設 UTC 造成免打擾時段誤判"""
+    return datetime.utcnow() + timedelta(hours=8)
+
 def default_settings(mode="elder"):
     return {
         "mode": mode,                     # "elder" 長輩模式 或 "child" 小孩模式
@@ -51,7 +55,7 @@ def load_data():
         "points": {
             "total": 0,
             "redeemed_this_month": 0,
-            "last_month": datetime.now().strftime("%Y-%m"),
+            "last_month": get_tw_now().strftime("%Y-%m"),
             "promo_free_days": 0,
             "last_share_week": "",
             "last_step_bonus_date": "",
@@ -66,7 +70,7 @@ def save_data(data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 def reset_monthly_if_needed(data):
-    current_month = datetime.now().strftime("%Y-%m")
+    current_month = get_tw_now().strftime("%Y-%m")
     if data["points"].get("last_month") != current_month:
         data["points"]["last_month"] = current_month
         data["points"]["redeemed_this_month"] = 0
@@ -104,7 +108,7 @@ def push_alert(message_text):
 # ==========================================
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安 V1.0 後端伺服器運作中！", 200
+    return "聯馨安 V1.0 後端伺服器運作中！（台灣時間）", 200
 
 # ==========================================
 # 1. 接收 Android App 狀態回報 API（支援長輩/小孩雙模式）
@@ -123,7 +127,7 @@ def receive_report():
 
     data = load_data()
     reset_monthly_if_needed(data)
-    now = datetime.now()
+    now = get_tw_now()
     today_str = now.strftime("%Y-%m-%d")
 
     # 防呆：單一主帳號最多綁定 5 位家人（防陌生人團購）
@@ -230,7 +234,7 @@ def receive_report():
 @app.route("/check_inactivity", methods=["GET"])
 def check_inactivity():
     data = load_data()
-    now = datetime.now()
+    now = get_tw_now()
     if data.get("pause_until") and now < datetime.strptime(data["pause_until"], "%Y-%m-%d %H:%M:%S"):
         return jsonify({"status": "paused"}), 200
 
@@ -285,7 +289,8 @@ def handle_message(event):
     user_id = event.source.user_id
     data = load_data()
     reset_monthly_if_needed(data)
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    now = get_tw_now()
+    today_str = now.strftime("%Y-%m-%d")
 
     # (1) 產生專屬綁定 QR 碼圖片
     if user_text.upper() == "QR":
@@ -349,7 +354,7 @@ def handle_message(event):
 
     # (5) 每週社群分享獎勵（防洗分：每週限 1 次）
     elif user_text == "分享":
-        current_week = datetime.now().strftime("%Y-W%W")
+        current_week = now.strftime("%Y-W%W")
         if data["points"]["last_share_week"] == current_week:
             reply = "本週的社群分享獎勵已經領取過囉！下週再來分享「安心小報」吧。"
         else:
@@ -358,16 +363,21 @@ def handle_message(event):
             save_data(data)
             reply = "感謝把溫暖分享給親友！獲得 +15 點聯馨值 💖"
 
-    # (6) 暫停偵測免打擾
+    # (6) 暫停偵測免打擾 / 恢復正常守護
     elif user_text.startswith("暫停"):
         parts = user_text.split()
         days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
-        until_dt = datetime.now() + timedelta(days=days)
+        until_dt = now + timedelta(days=days)
         data["pause_until"] = until_dt.strftime("%Y-%m-%d %H:%M:%S")
         save_data(data)
         reply = f"已開啟免打擾模式 {days} 天，直到 {data['pause_until']} 前不會發送異常預警。"
 
-    # (7) 自訂設定範例指令：例如輸入「設定 電量 15」或「設定 失聯 24」或「設定 螢幕 180」
+    elif user_text in ["恢復", "取消暫停"]:
+        data["pause_until"] = None
+        save_data(data)
+        reply = "✅ 已解除免打擾模式，聯馨安恢復正常守護與預警通知！"
+
+    # (7) 自訂設定指令
     elif user_text.startswith("設定"):
         parts = user_text.split()
         if len(parts) == 3 and parts[2].isdigit():
@@ -387,7 +397,8 @@ def handle_message(event):
                 "請輸入：\n"
                 "• 設定 電量 15（低於15%提醒）\n"
                 "• 設定 失聯 24（24小時沒動靜警報）\n"
-                "• 設定 螢幕 180（小孩單日超過180分鐘提醒）"
+                "• 設定 螢幕 180（小孩單日超過180分鐘提醒）\n"
+                "• 恢復（解除暫停免打擾）"
             )
 
     else:
