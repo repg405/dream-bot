@@ -33,6 +33,7 @@ def default_settings(mode="elder"):
         "activity_drop_ratio": 0.5,       # 活動量下滑比例 (低於 7 天平均 50% 預警)
         "quiet_start_hour": 23,           # 免打擾開始時間 (23:00)
         "quiet_end_hour": 7,              # 免打擾結束時間 (07:00)
+        "alert_cooldown_hours": 2,        # 同一種警報的防洗版冷卻時間 (小時)
     }
 
 def load_data():
@@ -77,6 +78,20 @@ def is_quiet_hour(settings, hour):
         return hour >= start or hour < end
     return start <= hour < end
 
+def can_send_alert(member, alert_type, now):
+    """檢查警報冷卻時間，避免每 15 分鐘重複洗版"""
+    last_alerts = member.setdefault("last_alerts", {})
+    last_time_str = last_alerts.get(alert_type)
+    cooldown = member.get("settings", {}).get("alert_cooldown_hours", 2)
+
+    if last_time_str:
+        last_dt = datetime.strptime(last_time_str, "%Y-%m-%d %H:%M:%S")
+        if (now - last_dt).total_seconds() < cooldown * 3600:
+            return False
+
+    last_alerts[alert_type] = now.strftime("%Y-%m-%d %H:%M:%S")
+    return True
+
 def push_alert(message_text):
     if ADMIN_USER_ID and LINE_CHANNEL_ACCESS_TOKEN:
         try:
@@ -119,6 +134,7 @@ def receive_report():
             "name": name,
             "settings": default_settings(mode),
             "last_report_time": None,
+            "last_alerts": {},
             "battery": battery,
             "is_charging": is_charging,
             "daily_history": []
@@ -130,6 +146,7 @@ def receive_report():
     member["battery"] = battery
     member["is_charging"] = is_charging
     settings = member["settings"]
+    settings["mode"] = mode  # 同步更新 App 端切換的模式
 
     # 更新今日歷史數據（保留最近 30 天供 7/15/30 天圖表使用）
     history = member["daily_history"]
@@ -155,9 +172,10 @@ def receive_report():
             is_paused = True
 
     if not is_paused and not is_quiet_hour(settings, now.hour):
-        # (A) 低電量提醒（兩種模式共用）
+        # (A) 低電量提醒（兩種模式共用，含防洗版冷卻）
         if battery <= settings["low_battery_threshold"] and not is_charging:
-            alerts.append(f"🟡【聯馨安・電量提醒】{name} 手機電量剩 {battery}% 且未充電，晚點可以提醒充電喔！")
+            if can_send_alert(member, "low_battery", now):
+                alerts.append(f"🟡【聯馨安・電量提醒】{name} 手機電量剩 {battery}% 且未充電，晚點可以提醒充電喔！")
 
         # 計算過去 7 天個人基準線
         past_7 = [h for h in history if h["date"] != today_str][-7:]
@@ -175,26 +193,29 @@ def receive_report():
             ratio = settings["activity_drop_ratio"]
             if avg_unlocks > 0 and avg_steps > 0:
                 if unlocks < avg_unlocks * ratio and steps < avg_steps * ratio:
-                    alerts.append(
-                        f"🟡【聯馨安・長輩活動預警】{name}\n"
-                        f"今日解鎖：{unlocks} 次（平時均 {int(avg_unlocks)}）\n"
-                        f"今日步數：{steps} 步（平時均 {int(avg_steps)}）\n"
-                        f"活動力明顯下降，建議晚上抽空關心一下！"
-                    )
+                    if can_send_alert(member, "elder_activity", now):
+                        alerts.append(
+                            f"🟡【聯馨安・長輩活動預警】{name}\n"
+                            f"今日解鎖：{unlocks} 次（平時均 {int(avg_unlocks)}）\n"
+                            f"今日步數：{steps} 步（平時均 {int(avg_steps)}）\n"
+                            f"活動力明顯下降，建議晚上抽空關心一下！"
+                        )
 
         # (C) 小孩模式：手機使用過長 或 活力下降預警
         if settings["mode"] == "child":
             if screen_minutes >= settings["child_screen_limit_min"]:
-                alerts.append(
-                    f"🟠【聯馨安・螢幕提醒】{name}\n"
-                    f"今日螢幕使用已達 {screen_minutes} 分鐘（超過設定 {settings['child_screen_limit_min']} 分鐘），記得提醒孩子休息喔！"
-                )
+                if can_send_alert(member, "child_screen", now):
+                    alerts.append(
+                        f"🟠【聯馨安・螢幕提醒】{name}\n"
+                        f"今日螢幕使用已達 {screen_minutes} 分鐘（超過設定 {settings['child_screen_limit_min']} 分鐘），記得提醒孩子休息喔！"
+                    )
             if len(past_7) >= 3 and now.hour >= 18 and avg_steps > 0:
                 if steps < avg_steps * settings["activity_drop_ratio"]:
-                    alerts.append(
-                        f"🟡【聯馨安・活力提醒】{name}\n"
-                        f"今日步數僅 {steps} 步（平時均 {int(avg_steps)}），今天活動量偏低，有空可以帶出門走走！"
-                    )
+                    if can_send_alert(member, "child_activity", now):
+                        alerts.append(
+                            f"🟡【聯馨安・活力提醒】{name}\n"
+                            f"今日步數僅 {steps} 步（平時均 {int(avg_steps)}），今天活動量偏低，有空可以帶出門走走！"
+                        )
 
     save_data(data)
 
@@ -220,10 +241,11 @@ def check_inactivity():
         last_dt = datetime.strptime(member["last_report_time"], "%Y-%m-%d %H:%M:%S")
         hours_diff = (now - last_dt).total_seconds() / 3600
         limit = member["settings"].get("inactivity_hours", 48)
-        if hours_diff >= limit:
+        if hours_diff >= limit and can_send_alert(member, "inactivity", now):
             push_alert(f"🔴【聯馨安・緊急預警】{member['name']} 手機已連續 {int(hours_diff)} 小時無回報，請立刻確認狀況！")
             sent += 1
 
+    save_data(data)
     return jsonify({"status": "checked", "alerts_sent": sent}), 200
 
 # ==========================================
