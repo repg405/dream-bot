@@ -17,6 +17,7 @@ handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
 DATA_FILE = "lianxinan_v1_data.json"
 DATA_LOCK = threading.Lock()
+MAX_HISTORY_DAYS = 90  # 擴充保留 90 天（3 個月）
 
 def get_tw_now():
     return datetime.utcnow() + timedelta(hours=8)
@@ -38,9 +39,9 @@ def load_data():
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 data.setdefault("members", {})
-                data.setdefault("bindings", {})    # {line_user_id: [device_id, ...]}
-                data.setdefault("user_pause", {})  # {line_user_id: "YYYY-MM-DD HH:MM:SS"}
-                data.setdefault("points", {})      # {line_user_id: {...}}
+                data.setdefault("bindings", {})
+                data.setdefault("user_pause", {})
+                data.setdefault("points", {})
                 return data
         except Exception:
             pass
@@ -90,7 +91,6 @@ def can_send_alert(member, alert_type, now):
     return True
 
 def get_device_watchers(data, device_id):
-    # 嚴格只回傳有明確綁定此裝置的 LINE User ID，絕不兜底推給管理員
     watchers = [uid for uid, devs in data.get("bindings", {}).items() if device_id in devs]
     owner = data["members"].get(device_id, {}).get("owner_user_id", "").strip()
     if owner:
@@ -110,11 +110,8 @@ def push_alert_to_watchers(data, device_id, msg, now):
 
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安（嚴格隱私隔離版）運作中！", 200
+    return "聯馨安（90天圖表＋嚴格隱私隔離版）運作中！", 200
 
-# ==========================================
-# 1. 記錄端回報狀態 API
-# ==========================================
 @app.route("/report", methods=["POST"])
 def receive_report():
     p = request.get_json() or {}
@@ -155,7 +152,6 @@ def receive_report():
         m["name"] = name
         if owner_id:
             m["owner_user_id"] = owner_id
-            # 確保 owner 也在 bindings 清單內
             devs = data["bindings"].setdefault(owner_id, [])
             if dev_id not in devs:
                 devs.append(dev_id)
@@ -171,7 +167,7 @@ def receive_report():
             entry.update({"unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
         else:
             hist.append({"date": today_str, "unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
-            m["daily_history"] = hist[-7:]
+            m["daily_history"] = hist[-MAX_HISTORY_DAYS:]
 
         if not is_quiet_hour(m["settings"], now.hour):
             s = m["settings"]
@@ -189,9 +185,6 @@ def receive_report():
 
     return jsonify({"status": "ok", "alerts_sent": len(alerts)}), 200
 
-# ==========================================
-# 2. 被通知端掃碼綁定記錄端 API
-# ==========================================
 @app.route("/bind_device", methods=["POST"])
 def bind_device():
     p = request.get_json() or {}
@@ -210,9 +203,6 @@ def bind_device():
 
     return jsonify({"status": "ok", "message": f"已成功綁定「{name}」"}), 200
 
-# ==========================================
-# 3. 查詢被通知端「自己」已綁定的家人紀錄 API（嚴格隔離）
-# ==========================================
 @app.route("/my_members", methods=["GET"])
 def my_members():
     line_user_id = str(request.args.get("line_user_id", "")).strip()
@@ -233,15 +223,13 @@ def my_members():
                     "battery": m.get("battery", 0),
                     "is_charging": m.get("is_charging", False),
                     "last_report_time": m.get("last_report_time", "尚未回報"),
+                    "child_screen_limit_min": m.get("settings", {}).get("child_screen_limit_min", 240),
                     "daily_history": m.get("daily_history", [])
                 })
         pts = get_user_points(data, line_user_id)
 
     return jsonify({"status": "ok", "members": result, "points": pts}), 200
 
-# ==========================================
-# 4. App 獎勵兌換與分享 API
-# ==========================================
 @app.route("/rewards/action", methods=["POST"])
 def rewards_action():
     p = request.get_json() or {}
@@ -279,9 +267,6 @@ def rewards_action():
 
     return jsonify({"status": "ok", "message": msg, "points": pts}), 200
 
-# ==========================================
-# 5. 失聯檢查 API
-# ==========================================
 @app.route("/check_inactivity", methods=["GET"])
 def check_inactivity():
     now = get_tw_now()
@@ -302,9 +287,6 @@ def check_inactivity():
 
     return jsonify({"status": "checked", "alerts_sent": len(pending_alerts)}), 200
 
-# ==========================================
-# 6. LINE Bot Webhook（完全按個人 User ID 隔離）
-# ==========================================
 @app.route("/callback", methods=["POST"])
 def callback():
     sig = request.headers.get("X-Line-Signature", "")
@@ -337,7 +319,6 @@ def handle_message(event):
             reply = f"你的專屬 LINE User ID：\n{uid}"
 
         elif txt == "狀態":
-            # 嚴格隔離：只讀取該用戶自己的綁定清單
             devs = data["bindings"].get(uid, [])
             if not devs:
                 reply = "你目前尚未綁定任何家人手機喔！\n請在 App 的「綁定」頁掃描家人手機 QR 碼。"
