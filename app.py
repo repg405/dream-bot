@@ -1,143 +1,386 @@
 import os
-import random
-from flask import Flask, request, abort
-
-# LINE 官方 SDK (v3)
-from linebot.v3 import WebhookHandler
-from linebot.v3.exceptions import InvalidSignatureError
-from linebot.v3.messaging import (
-    Configuration,
-    ApiClient,
-    MessagingApi,
-    ReplyMessageRequest,
-    TextMessage
-)
-from linebot.v3.webhooks import MessageEvent, TextMessageContent
-
-# Google Gemini AI SDK
-from google import genai
+import json
+import uuid
+from datetime import datetime, timedelta
+from flask import Flask, request, abort, jsonify
+from linebot import LineBotApi, WebhookHandler
+from linebot.exceptions import InvalidSignatureError
+from linebot.models import MessageEvent, TextMessage, TextSendMessage, ImageSendMessage
 
 app = Flask(__name__)
 
-# --- 1. 設定金鑰（建議正式上線時改用環境變數） ---
-LINE_CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "這裡填你的_LINE_Access_Token")
-LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "這裡填你的_LINE_Channel_Secret")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "這裡填你的_Gemini_API_Key")
+# ==========================================
+# 環境變數設定（沿用你在 Render 設好的名稱）
+# ==========================================
+LINE_CHANNEL_ACCESS_TOKEN = os.environ.get('LINE_CHANNEL_ACCESS_TOKEN', '')
+LINE_CHANNEL_SECRET = os.environ.get('LINE_CHANNEL_SECRET', '')
+ADMIN_USER_ID = os.environ.get('ADMIN_LINE_USER_ID', '')
 
-configuration = Configuration(access_token=LINE_CHANNEL_ACCESS_TOKEN)
+line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
-ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# --- 2. 預先準備好的「今日運勢色卡」 ---
-FORTUNE_CARDS = [
-    {
-        "color": "暖陽橘 🧡",
-        "keyword": "行動與好運",
-        "love": "★★★★☆",
-        "work": "★★★★★",
-        "message": "今天適合把一直想做的事情跨出第一步，你的熱情會吸引貴人幫忙！"
-    },
-    {
-        "color": "迷霧藍 💙",
-        "keyword": "沉澱與休息",
-        "love": "★★★☆☆",
-        "work": "★★★☆☆",
-        "message": "最近是不是太累了？今天宜放慢腳步，給自己一杯好喝的飲料，答案會自己浮現。"
-    },
-    {
-        "color": "森林綠 💚",
-        "keyword": "療癒與轉機",
-        "love": "★★★★☆",
-        "work": "★★★★☆",
-        "message": "原本卡住的事情今天會有小鬆動，試著換個角度想，會發現意想不到的好選擇。"
-    },
-    {
-        "color": "薰衣草紫 💜",
-        "keyword": "直覺與靈感",
-        "love": "★★★★★",
-        "work": "★★★☆☆",
-        "message": "相信你今天的第一直覺！晚上特別適合記錄心情或聽首放鬆的音樂。"
-    },
-]
+# ==========================================
+# 暫存資料庫（MVP 測試用；正式上架再換 Supabase/Postgres）
+# ==========================================
+DATA_FILE = "lianxinan_v1_data.json"
 
-def ask_gemini_dream(dream_text: str) -> str:
-    """呼叫 Gemini AI 進行解夢"""
-    prompt = f"""
-    你是一位溫柔、富有同理心且懂心理學與傳統象徵的解夢師。
-    用戶昨晚夢到了：「{dream_text}」
-    請用繁體中文、輕鬆好讀的語氣，分成以下三段回覆（總字數控制在 250 字內，適合在 LINE 閱讀）：
-    1. 【潛意識解讀】：從心理壓力或情緒角度分析
-    2. 【象徵與提醒】：這個夢可能帶來的生活小提示
-    3. 【今日小行動】：給用戶一個今天就能做的小建議
-    """
-    try:
-        response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        return response.text
-    except Exception as e:
-        return "抱歉，解夢師現在稍微有點忙碌，請晚一點再試試看喔！"
+def default_settings(mode="elder"):
+    return {
+        "mode": mode,                     # "elder" 長輩模式 或 "child" 小孩模式
+        "low_battery_threshold": 20,      # 低電量提醒門檻 (%)
+        "inactivity_hours": 48,           # 失聯預警小時數 (24 / 48 / 72)
+        "child_screen_limit_min": 240,    # 小孩模式：單日螢幕使用上限 (分鐘，預設 4 小時)
+        "activity_drop_ratio": 0.5,       # 活動量下滑比例 (低於 7 天平均 50% 預警)
+        "quiet_start_hour": 23,           # 免打擾開始時間 (23:00)
+        "quiet_end_hour": 7,              # 免打擾結束時間 (07:00)
+    }
 
-# --- 3. 接收 LINE 訊息的入口（Webhook） ---
-@app.route("/callback", methods=['POST'])
+def load_data():
+    if os.path.exists(DATA_FILE):
+        try:
+            with open(DATA_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {
+        "members": {},  # 綁定的家人資料（上限 5 位，防陌生人團購）
+        "used_trial_devices": [],  # 已領過首綁免費序號的 Android ID（防重裝洗免費）
+        "used_trial_users": [],    # 已領過首綁免費序號的 LINE User ID
+        "referral_codes": {},      # 推薦序號紀錄 {"LXA-XXXX": {"owner": user_id, "used_by": None, "paid": False}}
+        "points": {
+            "total": 0,
+            "redeemed_this_month": 0,
+            "last_month": datetime.now().strftime("%Y-%m"),
+            "promo_free_days": 0,
+            "last_share_week": "",
+            "last_step_bonus_date": "",
+            "last_greet_date": "",
+            "greet_count_today": 0
+        },
+        "pause_until": None
+    }
+
+def save_data(data):
+    with open(DATA_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+def reset_monthly_if_needed(data):
+    current_month = datetime.now().strftime("%Y-%m")
+    if data["points"].get("last_month") != current_month:
+        data["points"]["last_month"] = current_month
+        data["points"]["redeemed_this_month"] = 0
+
+def is_quiet_hour(settings, hour):
+    start = settings.get("quiet_start_hour", 23)
+    end = settings.get("quiet_end_hour", 7)
+    if start > end:
+        return hour >= start or hour < end
+    return start <= hour < end
+
+def push_alert(message_text):
+    if ADMIN_USER_ID and LINE_CHANNEL_ACCESS_TOKEN:
+        try:
+            line_bot_api.push_message(ADMIN_USER_ID, TextSendMessage(text=message_text))
+        except Exception as e:
+            print(f"推播失敗: {e}")
+
+# ==========================================
+# 首頁健康檢查
+# ==========================================
+@app.route("/", methods=["GET"])
+def home():
+    return "聯馨安 V1.0 後端伺服器運作中！", 200
+
+# ==========================================
+# 1. 接收 Android App 狀態回報 API（支援長輩/小孩雙模式）
+# ==========================================
+@app.route("/report", methods=["POST"])
+def receive_report():
+    payload = request.get_json() or {}
+    device_id = str(payload.get("device_id", "default_device"))
+    name = str(payload.get("name", "家人"))
+    mode = payload.get("mode", "elder")  # "elder" 或 "child"
+    unlocks = int(payload.get("unlocks", 0))
+    screen_minutes = int(payload.get("screen_minutes", 0))
+    steps = int(payload.get("steps", 0))
+    battery = int(payload.get("battery", 100))
+    is_charging = bool(payload.get("is_charging", False))
+
+    data = load_data()
+    reset_monthly_if_needed(data)
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+
+    # 防呆：單一主帳號最多綁定 5 位家人（防陌生人團購）
+    if device_id not in data["members"]:
+        if len(data["members"]) >= 5:
+            return jsonify({"status": "error", "message": "已達單一家庭帳號最多 5 位成員上限"}), 403
+        data["members"][device_id] = {
+            "name": name,
+            "settings": default_settings(mode),
+            "last_report_time": None,
+            "battery": battery,
+            "is_charging": is_charging,
+            "daily_history": []
+        }
+
+    member = data["members"][device_id]
+    member["name"] = name
+    member["last_report_time"] = now.strftime("%Y-%m-%d %H:%M:%S")
+    member["battery"] = battery
+    member["is_charging"] = is_charging
+    settings = member["settings"]
+
+    # 更新今日歷史數據（保留最近 30 天供 7/15/30 天圖表使用）
+    history = member["daily_history"]
+    today_entry = next((item for item in history if item["date"] == today_str), None)
+    if today_entry:
+        today_entry.update({"unlocks": unlocks, "screen_minutes": screen_minutes, "steps": steps})
+    else:
+        history.append({"date": today_str, "unlocks": unlocks, "screen_minutes": screen_minutes, "steps": steps})
+        member["daily_history"] = history[-30:]
+
+    # 首綁防呆：首次綁定的裝置發放 1 組「1個月免費試用推薦序號」
+    trial_code = None
+    if device_id not in data["used_trial_devices"]:
+        data["used_trial_devices"].append(device_id)
+        trial_code = f"LXA-{uuid.uuid4().hex[:6].upper()}"
+        data["referral_codes"][trial_code] = {"owner": ADMIN_USER_ID or "owner", "used_by": None, "paid": False}
+
+    # 檢查免打擾模式或半夜免打擾時段
+    alerts = []
+    is_paused = False
+    if data.get("pause_until"):
+        if now < datetime.strptime(data["pause_until"], "%Y-%m-%d %H:%M:%S"):
+            is_paused = True
+
+    if not is_paused and not is_quiet_hour(settings, now.hour):
+        # (A) 低電量提醒（兩種模式共用）
+        if battery <= settings["low_battery_threshold"] and not is_charging:
+            alerts.append(f"🟡【聯馨安・電量提醒】{name} 手機電量剩 {battery}% 且未充電，晚點可以提醒充電喔！")
+
+        # 計算過去 7 天個人基準線
+        past_7 = [h for h in history if h["date"] != today_str][-7:]
+        avg_unlocks = sum(h["unlocks"] for h in past_7) / len(past_7) if past_7 else 0
+        avg_steps = sum(h["steps"] for h in past_7) / len(past_7) if past_7 else 0
+
+        # 步數/活力達標獎勵（每日限 1 次，防搖步器洗分）
+        if len(past_7) >= 3 and (steps >= avg_steps or steps >= 3000):
+            if data["points"]["last_step_bonus_date"] != today_str:
+                data["points"]["total"] += 5
+                data["points"]["last_step_bonus_date"] = today_str
+
+        # (B) 長輩模式：活動量下滑預警
+        if settings["mode"] == "elder" and len(past_7) >= 3 and now.hour >= 18:
+            ratio = settings["activity_drop_ratio"]
+            if avg_unlocks > 0 and avg_steps > 0:
+                if unlocks < avg_unlocks * ratio and steps < avg_steps * ratio:
+                    alerts.append(
+                        f"🟡【聯馨安・長輩活動預警】{name}\n"
+                        f"今日解鎖：{unlocks} 次（平時均 {int(avg_unlocks)}）\n"
+                        f"今日步數：{steps} 步（平時均 {int(avg_steps)}）\n"
+                        f"活動力明顯下降，建議晚上抽空關心一下！"
+                    )
+
+        # (C) 小孩模式：手機使用過長 或 活力下降預警
+        if settings["mode"] == "child":
+            if screen_minutes >= settings["child_screen_limit_min"]:
+                alerts.append(
+                    f"🟠【聯馨安・螢幕提醒】{name}\n"
+                    f"今日螢幕使用已達 {screen_minutes} 分鐘（超過設定 {settings['child_screen_limit_min']} 分鐘），記得提醒孩子休息喔！"
+                )
+            if len(past_7) >= 3 and now.hour >= 18 and avg_steps > 0:
+                if steps < avg_steps * settings["activity_drop_ratio"]:
+                    alerts.append(
+                        f"🟡【聯馨安・活力提醒】{name}\n"
+                        f"今日步數僅 {steps} 步（平時均 {int(avg_steps)}），今天活動量偏低，有空可以帶出門走走！"
+                    )
+
+    save_data(data)
+
+    for msg in alerts:
+        push_alert(msg)
+
+    return jsonify({"status": "ok", "alerts_sent": len(alerts), "new_trial_code": trial_code}), 200
+
+# ==========================================
+# 2. 失聯檢查 API（可設排程每小時呼叫）
+# ==========================================
+@app.route("/check_inactivity", methods=["GET"])
+def check_inactivity():
+    data = load_data()
+    now = datetime.now()
+    if data.get("pause_until") and now < datetime.strptime(data["pause_until"], "%Y-%m-%d %H:%M:%S"):
+        return jsonify({"status": "paused"}), 200
+
+    sent = 0
+    for dev_id, member in data["members"].items():
+        if not member.get("last_report_time"):
+            continue
+        last_dt = datetime.strptime(member["last_report_time"], "%Y-%m-%d %H:%M:%S")
+        hours_diff = (now - last_dt).total_seconds() / 3600
+        limit = member["settings"].get("inactivity_hours", 48)
+        if hours_diff >= limit:
+            push_alert(f"🔴【聯馨安・緊急預警】{member['name']} 手機已連續 {int(hours_diff)} 小時無回報，請立刻確認狀況！")
+            sent += 1
+
+    return jsonify({"status": "checked", "alerts_sent": sent}), 200
+
+# ==========================================
+# 3. 推薦序號核銷（真實付費後才發送推廣免費天數，防假帳號洗點）
+# ==========================================
+@app.route("/confirm_payment", methods=["POST"])
+def confirm_payment():
+    payload = request.get_json() or {}
+    code = str(payload.get("referral_code", "")).strip().upper()
+    data = load_data()
+
+    if code in data["referral_codes"] and not data["referral_codes"][code]["paid"]:
+        data["referral_codes"][code]["paid"] = True
+        data["points"]["promo_free_days"] += 10
+        save_data(data)
+        push_alert(f"🎉【聯馨安・推廣成功】親友已成為正式付費戶（序號 {code}），已發放 10 天免費天數給你！")
+        return jsonify({"status": "reward_granted"}), 200
+
+    return jsonify({"status": "ignored"}), 200
+
+# ==========================================
+# 4. LINE Bot Webhook 與 6 格圖文按鈕指令
+# ==========================================
+@app.route("/callback", methods=["POST"])
 def callback():
-    signature = request.headers.get('X-Line-Signature', '')
+    signature = request.headers.get("X-Line-Signature", "")
     body = request.get_data(as_text=True)
-
     try:
         handler.handle(body, signature)
     except InvalidSignatureError:
         abort(400)
+    return "OK"
 
-    return 'OK'
-
-# --- 4. 處理用戶傳來的文字訊息 ---
-@handler.add(MessageEvent, message=TextMessageContent)
+@handler.add(MessageEvent, message=TextMessage)
 def handle_message(event):
     user_text = event.message.text.strip()
+    user_id = event.source.user_id
+    data = load_data()
+    reset_monthly_if_needed(data)
+    today_str = datetime.now().strftime("%Y-%m-%d")
 
-    # 功能一：抽卡 / 今日運勢
-    if user_text in ["抽卡", "運勢", "今日運勢"]:
-        card = random.choice(FORTUNE_CARDS)
-        reply_text = (
-            f"✨ 你的今日色卡：{card['color']}\n"
-            f"🔑 關鍵字：{card['keyword']}\n"
-            f"────────────\n"
-            f"💕 感情：{card['love']}\n"
-            f"💼 工作：{card['work']}\n"
-            f"────────────\n"
-            f"💌 今日小語：\n{card['message']}"
-        )
-
-    # 功能二：AI 解夢
-    elif user_text.startswith("解夢"):
-        # 把前面的「解夢」、「：」、「 」去掉，留下夢境內容
-        dream_content = user_text.replace("解夢", "", 1).lstrip("：: ").strip()
-        if not dream_content:
-            reply_text = "想解夢的話，請輸入「解夢：你的夢境」\n例如：解夢：我夢到掉牙齒"
-        else:
-            reply_text = ask_gemini_dream(dream_content)
-
-    # 其他訊息：引導教學
-    else:
-        reply_text = (
-            "哈囉！歡迎來到你的專屬心靈小占卜 🌙\n\n"
-            "你可以對我說：\n"
-            "👉 「抽卡」：領取今天的幸運色卡與運勢\n"
-            "👉 「解夢：昨晚的夢」：讓 AI 幫你解析夢境\n"
-            "（例如：解夢：我夢到在天上飛）"
-        )
-
-    # 用免費的 Reply API 回覆用戶
-    with ApiClient(configuration) as api_client:
-        line_bot_api = MessagingApi(api_client)
+    # (1) 產生專屬綁定 QR 碼圖片
+    if user_text.upper() == "QR":
+        qr_data = f"LIANXINAN:{user_id}"
+        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data={qr_data}"
         line_bot_api.reply_message(
-            ReplyMessageRequest(
-                reply_token=event.reply_token,
-                messages=[TextMessage(text=reply_text)]
-            )
+            event.reply_token,
+            [
+                TextSendMessage(text="請打開「聯馨安」Android App 掃描下方 QR 碼，即可自動綁定接收通知喔！"),
+                ImageSendMessage(original_content_url=qr_url, preview_image_url=qr_url)
+            ]
         )
+        return
+
+    elif user_text.upper() == "ID":
+        reply = f"你的 LINE User ID 是：\n{user_id}\n\n（也可以直接點選「我的 QR 碼」掃碼綁定喔！）"
+
+    # (2) 查看所有綁定家人的最新狀態
+    elif user_text == "狀態":
+        if not data["members"]:
+            reply = "目前還沒綁定任何家人手機喔！等 Android App 掃碼綁定後就會顯示。"
+        else:
+            lines = ["【聯馨安・家人最新狀態】"]
+            for m in data["members"].values():
+                mode_str = "👴長輩" if m["settings"]["mode"] == "elder" else "🧒小孩"
+                chg = "充電中⚡" if m["is_charging"] else "未充電"
+                today_entry = next((h for h in m["daily_history"] if h["date"] == today_str), {"unlocks": 0, "steps": 0, "screen_minutes": 0})
+                lines.append(
+                    f"\n• {m['name']}（{mode_str}）\n"
+                    f"  電量：{m['battery']}% ({chg})\n"
+                    f"  解鎖：{today_entry['unlocks']} 次 | 步數：{today_entry['steps']} 步\n"
+                    f"  螢幕時間：{today_entry.get('screen_minutes', 0)} 分鐘"
+                )
+            reply = "\n".join(lines)
+
+    # (3) 查詢聯馨值與推廣序號
+    elif user_text == "聯馨值":
+        p = data["points"]
+        codes = [c for c, info in data["referral_codes"].items() if not info["used_by"]]
+        code_txt = f"\n可用免費試用序號：{codes[0]}" if codes else ""
+        reply = (
+            f"【我的聯馨值】\n"
+            f"目前累積：{p['total']} 點\n"
+            f"本月已折抵：{p['redeemed_this_month']} / 5 天（上限 5 天）\n"
+            f"推廣免費天數：{p['promo_free_days']} 天（無上限）{code_txt}\n\n"
+            f"💡 集滿 700 點點選「兌換」可折抵 5 天！"
+        )
+
+    # (4) 兌換免費天數（鎖定每月上限 5 天，守住 NT$49 底線）
+    elif user_text == "兌換":
+        p = data["points"]
+        if p["redeemed_this_month"] >= 5:
+            reply = "本月已達 5 天折抵上限囉！剩下的點數將繼續累積榮譽勳章，下個月再來兌換～"
+        elif p["total"] >= 700:
+            p["total"] -= 700
+            p["redeemed_this_month"] += 5
+            save_data(data)
+            reply = "🎉 兌換成功！已用 700 聯馨值折抵本月 5 天使用天數！"
+        else:
+            reply = f"目前 {p['total']} 點，距離 700 點還差 {700 - p['total']} 點，多陪家人聊聊或走走就能集滿囉！"
+
+    # (5) 每週社群分享獎勵（防洗分：每週限 1 次）
+    elif user_text == "分享":
+        current_week = datetime.now().strftime("%Y-W%W")
+        if data["points"]["last_share_week"] == current_week:
+            reply = "本週的社群分享獎勵已經領取過囉！下週再來分享「安心小報」吧。"
+        else:
+            data["points"]["total"] += 15
+            data["points"]["last_share_week"] = current_week
+            save_data(data)
+            reply = "感謝把溫暖分享給親友！獲得 +15 點聯馨值 💖"
+
+    # (6) 暫停偵測免打擾
+    elif user_text.startswith("暫停"):
+        parts = user_text.split()
+        days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
+        until_dt = datetime.now() + timedelta(days=days)
+        data["pause_until"] = until_dt.strftime("%Y-%m-%d %H:%M:%S")
+        save_data(data)
+        reply = f"已開啟免打擾模式 {days} 天，直到 {data['pause_until']} 前不會發送異常預警。"
+
+    # (7) 自訂設定範例指令：例如輸入「設定 電量 15」或「設定 失聯 24」或「設定 螢幕 180」
+    elif user_text.startswith("設定"):
+        parts = user_text.split()
+        if len(parts) == 3 and parts[2].isdigit():
+            val = int(parts[2])
+            for m in data["members"].values():
+                if parts[1] == "電量":
+                    m["settings"]["low_battery_threshold"] = val
+                elif parts[1] == "失聯":
+                    m["settings"]["inactivity_hours"] = val
+                elif parts[1] == "螢幕":
+                    m["settings"]["child_screen_limit_min"] = val
+            save_data(data)
+            reply = f"✅ 已更新所有成員的「{parts[1]}」通知門檻為：{val}"
+        else:
+            reply = (
+                "【自訂通知設定說明】\n"
+                "請輸入：\n"
+                "• 設定 電量 15（低於15%提醒）\n"
+                "• 設定 失聯 24（24小時沒動靜警報）\n"
+                "• 設定 螢幕 180（小孩單日超過180分鐘提醒）"
+            )
+
+    else:
+        bonus_msg = ""
+        if data["points"]["last_greet_date"] != today_str:
+            data["points"]["last_greet_date"] = today_str
+            data["points"]["greet_count_today"] = 0
+        if data["points"]["greet_count_today"] < 2:
+            data["points"]["total"] += 5
+            data["points"]["greet_count_today"] += 1
+            save_data(data)
+            bonus_msg = "\n（今日關懷互動 +5 聯馨值！）"
+        reply = f"收到！可點擊下方圖示按鈕，或輸入「設定」調整通知門檻。{bonus_msg}"
+
+    line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply))
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
