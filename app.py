@@ -1,5 +1,6 @@
 import os
 import json
+import random
 import threading
 from datetime import datetime, timedelta
 from flask import Flask, request, abort, jsonify
@@ -17,7 +18,7 @@ handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
 DATA_FILE = "lianxinan_v1_data.json"
 DATA_LOCK = threading.Lock()
-MAX_HISTORY_DAYS = 90  # 擴充保留 90 天（3 個月）
+MAX_HISTORY_DAYS = 90
 
 def get_tw_now():
     return datetime.utcnow() + timedelta(hours=8)
@@ -42,10 +43,11 @@ def load_data():
                 data.setdefault("bindings", {})
                 data.setdefault("user_pause", {})
                 data.setdefault("points", {})
+                data.setdefault("bind_codes", {})  # {code: {"line_user_id": ..., "expires_at": ...}}
                 return data
         except Exception:
             pass
-    return {"members": {}, "bindings": {}, "user_pause": {}, "points": {}}
+    return {"members": {}, "bindings": {}, "user_pause": {}, "points": {}, "bind_codes": {}}
 
 def save_data(data):
     tmp_file = f"{DATA_FILE}.tmp"
@@ -108,9 +110,64 @@ def push_alert_to_watchers(data, device_id, msg, now):
         except Exception as e:
             print(f"推播失敗 ({uid}): {e}")
 
+def cleanup_expired_codes(data, now):
+    codes = data.get("bind_codes", {})
+    expired = []
+    for c, info in codes.items():
+        try:
+            if now > datetime.strptime(info["expires_at"], "%Y-%m-%d %H:%M:%S"):
+                expired.append(c)
+        except Exception:
+            expired.append(c)
+    for c in expired:
+        codes.pop(c, None)
+
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安（90天圖表＋嚴格隱私隔離版）運作中！", 200
+    return "聯馨安（6碼綁定＋90天圖表＋嚴格隱私隔離版）運作中！", 200
+
+# ==========================================
+# 新增：6 碼綁定驗證碼 API
+# ==========================================
+@app.route("/bind_code/create", methods=["POST"])
+def create_bind_code():
+    now = get_tw_now()
+    expires = now + timedelta(minutes=10)
+    with DATA_LOCK:
+        data = load_data()
+        cleanup_expired_codes(data, now)
+        code = f"{random.randint(100000, 999999)}"
+        while code in data["bind_codes"]:
+            code = f"{random.randint(100000, 999999)}"
+        data["bind_codes"][code] = {
+            "line_user_id": "",
+            "expires_at": expires.strftime("%Y-%m-%d %H:%M:%S")
+        }
+        save_data(data)
+    return jsonify({"status": "ok", "code": code, "expires_in_minutes": 10}), 200
+
+@app.route("/bind_code/check", methods=["GET"])
+def check_bind_code():
+    code = str(request.args.get("code", "")).strip()
+    if len(code) != 6 or not code.isdigit():
+        return jsonify({"status": "error", "bound": False, "message": "無效的綁定碼"}), 400
+
+    now = get_tw_now()
+    with DATA_LOCK:
+        data = load_data()
+        cleanup_expired_codes(data, now)
+        info = data["bind_codes"].get(code)
+        if not info:
+            save_data(data)
+            return jsonify({"status": "expired", "bound": False, "message": "綁定碼已過期，請重新產生"}), 200
+        uid = info.get("line_user_id", "").strip()
+        if uid:
+            # 綁定成功後立即清除驗證碼，避免重複使用
+            data["bind_codes"].pop(code, None)
+            save_data(data)
+            return jsonify({"status": "ok", "bound": True, "line_user_id": uid, "message": "✅ LINE 帳號綁定成功！"}), 200
+
+    return jsonify({"status": "pending", "bound": False, "message": "尚未收到 LINE 驗證訊息，請先到官方帳號傳送這 6 碼數字"}), 200
 
 @app.route("/report", methods=["POST"])
 def receive_report():
@@ -306,8 +363,18 @@ def handle_message(event):
 
     with DATA_LOCK:
         data = load_data()
+        cleanup_expired_codes(data, now)
 
-        if txt.upper() == "QR":
+        # 收到純 6 碼數字時，自動完成綁定
+        if len(txt) == 6 and txt.isdigit():
+            if txt in data["bind_codes"]:
+                data["bind_codes"][txt]["line_user_id"] = uid
+                save_data(data)
+                reply = "✅ 驗證成功！\n請切回「聯馨安」App，點擊「檢查綁定狀態」即可完成綁定。"
+            else:
+                reply = "⚠️ 這個 6 碼綁定碼不存在或已過期，請在 App 重新產生喔！"
+
+        elif txt.upper() == "QR":
             qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=LIANXINAN:{uid}"
             line_bot_api.reply_message(event.reply_token, [
                 TextSendMessage(text="請在「聯馨安」App 的「綁定」頁面掃描下方 QR 碼即可綁定 LINE 通知！"),
@@ -374,7 +441,7 @@ def handle_message(event):
                 reply = "指令格式：\n• 設定 電量 20\n• 設定 失聯 48\n• 設定 螢幕 240"
 
         else:
-            reply = "常用指令：狀態、QR、ID、暫停 3、恢復、設定"
+            reply = "常用指令：狀態、ID、暫停 3、恢復、設定\n（若要綁定 App，請直接傳送 App 顯示的 6 碼數字）"
 
     line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply))
 
