@@ -1,5 +1,6 @@
 import os
 import json
+import threading
 from datetime import datetime, timedelta
 from flask import Flask, request, abort, jsonify
 from linebot import LineBotApi, WebhookHandler
@@ -10,12 +11,12 @@ app = Flask(__name__)
 
 LINE_CHANNEL_ACCESS_TOKEN = os.environ.get('LINE_CHANNEL_ACCESS_TOKEN', '')
 LINE_CHANNEL_SECRET = os.environ.get('LINE_CHANNEL_SECRET', '')
-ADMIN_USER_ID = os.environ.get('ADMIN_LINE_USER_ID', '')
 
 line_bot_api = LineBotApi(LINE_CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(LINE_CHANNEL_SECRET)
 
 DATA_FILE = "lianxinan_v1_data.json"
+DATA_LOCK = threading.Lock()
 
 def get_tw_now():
     return datetime.utcnow() + timedelta(hours=8)
@@ -37,32 +38,41 @@ def load_data():
             with open(DATA_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 data.setdefault("members", {})
-                data.setdefault("bindings", {})   # {line_user_id: [device_id, ...]}
-                data.setdefault("points", {})     # {line_user_id: {...}}
-                data.setdefault("pause_until", None)
+                data.setdefault("bindings", {})    # {line_user_id: [device_id, ...]}
+                data.setdefault("user_pause", {})  # {line_user_id: "YYYY-MM-DD HH:MM:SS"}
+                data.setdefault("points", {})      # {line_user_id: {...}}
                 return data
         except Exception:
             pass
-    return {"members": {}, "bindings": {}, "points": {}, "pause_until": None}
+    return {"members": {}, "bindings": {}, "user_pause": {}, "points": {}}
 
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    tmp_file = f"{DATA_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_file, DATA_FILE)
 
 def get_user_points(data, user_id):
-    uid = user_id or ADMIN_USER_ID or "default_user"
     current_month = get_tw_now().strftime("%Y-%m")
-    p = data["points"].setdefault(uid, {
+    p = data["points"].setdefault(user_id, {
         "total": 100,
         "redeemed_this_month": 0,
         "last_month": current_month,
-        "last_share_week": "",
-        "last_step_bonus_date": ""
+        "last_share_week": ""
     })
     if p.get("last_month") != current_month:
         p["last_month"] = current_month
         p["redeemed_this_month"] = 0
     return p
+
+def is_user_paused(data, user_id, now):
+    pause_str = data.get("user_pause", {}).get(user_id)
+    if not pause_str:
+        return False
+    try:
+        return now < datetime.strptime(pause_str, "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return False
 
 def is_quiet_hour(settings, hour):
     s, e = settings.get("quiet_start_hour", 23), settings.get("quiet_end_hour", 7)
@@ -80,19 +90,19 @@ def can_send_alert(member, alert_type, now):
     return True
 
 def get_device_watchers(data, device_id):
+    # 嚴格只回傳有明確綁定此裝置的 LINE User ID，絕不兜底推給管理員
     watchers = [uid for uid, devs in data.get("bindings", {}).items() if device_id in devs]
-    if not watchers:
-        owner = data["members"].get(device_id, {}).get("owner_user_id")
-        if owner:
-            watchers.append(owner)
-        elif ADMIN_USER_ID:
-            watchers.append(ADMIN_USER_ID)
+    owner = data["members"].get(device_id, {}).get("owner_user_id", "").strip()
+    if owner:
+        watchers.append(owner)
     return list(set(watchers))
 
-def push_alert_to_watchers(data, device_id, msg):
+def push_alert_to_watchers(data, device_id, msg, now):
     if not LINE_CHANNEL_ACCESS_TOKEN:
         return
     for uid in get_device_watchers(data, device_id):
+        if is_user_paused(data, uid, now):
+            continue
         try:
             line_bot_api.push_message(uid, TextSendMessage(text=msg))
         except Exception as e:
@@ -100,7 +110,7 @@ def push_alert_to_watchers(data, device_id, msg):
 
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安雙角色後端運作中！", 200
+    return "聯馨安（嚴格隱私隔離版）運作中！", 200
 
 # ==========================================
 # 1. 記錄端回報狀態 API
@@ -108,9 +118,12 @@ def home():
 @app.route("/report", methods=["POST"])
 def receive_report():
     p = request.get_json() or {}
-    dev_id = str(p.get("device_id", "default"))
-    name = str(p.get("name", "家人"))
-    mode = p.get("mode", "elder")
+    dev_id = str(p.get("device_id", "")).strip()
+    if not dev_id:
+        return jsonify({"status": "error", "message": "缺少 device_id"}), 400
+
+    name = str(p.get("name", "家人")).strip()[:20] or "家人"
+    mode = p.get("mode", "elder") if p.get("mode") in ["elder", "child"] else "elder"
     owner_id = str(p.get("owner_user_id", "")).strip()
     unlocks = int(p.get("unlocks", 0))
     screen_min = int(p.get("screen_minutes", 0))
@@ -118,56 +131,61 @@ def receive_report():
     battery = int(p.get("battery", 100))
     is_charging = bool(p.get("is_charging", False))
 
-    data = load_data()
     now = get_tw_now()
     today_str = now.strftime("%Y-%m-%d")
-
-    if dev_id not in data["members"]:
-        data["members"][dev_id] = {
-            "device_id": dev_id,
-            "name": name,
-            "owner_user_id": owner_id or ADMIN_USER_ID,
-            "settings": default_settings(mode),
-            "last_report_time": None,
-            "last_alerts": {},
-            "battery": battery,
-            "is_charging": is_charging,
-            "daily_history": []
-        }
-
-    m = data["members"][dev_id]
-    m["device_id"] = dev_id
-    m["name"] = name
-    if owner_id:
-        m["owner_user_id"] = owner_id
-    m["last_report_time"] = now.strftime("%Y-%m-%d %H:%M:%S")
-    m["battery"] = battery
-    m["is_charging"] = is_charging
-    m["settings"]["mode"] = mode
-
-    hist = m["daily_history"]
-    entry = next((h for h in hist if h["date"] == today_str), None)
-    if entry:
-        entry.update({"unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
-    else:
-        hist.append({"date": today_str, "unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
-        m["daily_history"] = hist[-7:]
-
-    is_paused = data.get("pause_until") and now < datetime.strptime(data["pause_until"], "%Y-%m-%d %H:%M:%S")
     alerts = []
 
-    if not is_paused and not is_quiet_hour(m["settings"], now.hour):
-        s = m["settings"]
-        if battery <= s["low_battery_threshold"] and not is_charging:
-            if can_send_alert(m, "low_battery", now):
-                alerts.append(f"🟡【聯馨安・電量提醒】{name} 手機電量剩 {battery}%（未充電），記得提醒充電喔！")
-        if mode == "child" and screen_min >= s["child_screen_limit_min"]:
-            if can_send_alert(m, "child_screen", now):
-                alerts.append(f"🟠【聯馨安・螢幕提醒】{name} 今日已使用手機 {screen_min} 分鐘，記得休息！")
+    with DATA_LOCK:
+        data = load_data()
+        if dev_id not in data["members"]:
+            data["members"][dev_id] = {
+                "device_id": dev_id,
+                "name": name,
+                "owner_user_id": owner_id,
+                "settings": default_settings(mode),
+                "last_report_time": None,
+                "last_alerts": {},
+                "battery": battery,
+                "is_charging": is_charging,
+                "daily_history": []
+            }
 
-    save_data(data)
+        m = data["members"][dev_id]
+        m["device_id"] = dev_id
+        m["name"] = name
+        if owner_id:
+            m["owner_user_id"] = owner_id
+            # 確保 owner 也在 bindings 清單內
+            devs = data["bindings"].setdefault(owner_id, [])
+            if dev_id not in devs:
+                devs.append(dev_id)
+
+        m["last_report_time"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        m["battery"] = battery
+        m["is_charging"] = is_charging
+        m["settings"]["mode"] = mode
+
+        hist = m["daily_history"]
+        entry = next((h for h in hist if h["date"] == today_str), None)
+        if entry:
+            entry.update({"unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
+        else:
+            hist.append({"date": today_str, "unlocks": unlocks, "screen_minutes": screen_min, "steps": steps})
+            m["daily_history"] = hist[-7:]
+
+        if not is_quiet_hour(m["settings"], now.hour):
+            s = m["settings"]
+            if battery <= s["low_battery_threshold"] and not is_charging:
+                if can_send_alert(m, "low_battery", now):
+                    alerts.append(f"🟡【聯馨安・電量提醒】{name} 手機電量剩 {battery}%（未充電），記得提醒充電喔！")
+            if mode == "child" and screen_min >= s["child_screen_limit_min"]:
+                if can_send_alert(m, "child_screen", now):
+                    alerts.append(f"🟠【聯馨安・螢幕提醒】{name} 今日已使用手機 {screen_min} 分鐘，記得休息！")
+
+        save_data(data)
+
     for msg in alerts:
-        push_alert_to_watchers(data, dev_id, msg)
+        push_alert_to_watchers(data, dev_id, msg, now)
 
     return jsonify({"status": "ok", "alerts_sent": len(alerts)}), 200
 
@@ -182,39 +200,43 @@ def bind_device():
     if not line_user_id or not device_id:
         return jsonify({"status": "error", "message": "缺少 LINE User ID 或裝置 ID"}), 400
 
-    data = load_data()
-    devs = data["bindings"].setdefault(line_user_id, [])
-    if device_id not in devs:
-        devs.append(device_id)
-    if device_id in data["members"]:
-        data["members"][device_id]["owner_user_id"] = line_user_id
-    save_data(data)
-    name = data["members"].get(device_id, {}).get("name", "家人裝置")
+    with DATA_LOCK:
+        data = load_data()
+        devs = data["bindings"].setdefault(line_user_id, [])
+        if device_id not in devs:
+            devs.append(device_id)
+        save_data(data)
+        name = data["members"].get(device_id, {}).get("name", "家人裝置")
+
     return jsonify({"status": "ok", "message": f"已成功綁定「{name}」"}), 200
 
 # ==========================================
-# 3. 查詢被通知端已綁定的家人紀錄與圖表數據 API
+# 3. 查詢被通知端「自己」已綁定的家人紀錄 API（嚴格隔離）
 # ==========================================
 @app.route("/my_members", methods=["GET"])
 def my_members():
     line_user_id = str(request.args.get("line_user_id", "")).strip()
-    data = load_data()
-    devs = data["bindings"].get(line_user_id, [])
+    if not line_user_id:
+        return jsonify({"status": "error", "message": "缺少 line_user_id", "members": []}), 400
 
-    result = []
-    for dev_id in devs:
-        m = data["members"].get(dev_id)
-        if m:
-            result.append({
-                "device_id": dev_id,
-                "name": m.get("name", "家人"),
-                "mode": m.get("settings", {}).get("mode", "elder"),
-                "battery": m.get("battery", 0),
-                "is_charging": m.get("is_charging", False),
-                "last_report_time": m.get("last_report_time", "尚未回報"),
-                "daily_history": m.get("daily_history", [])
-            })
-    pts = get_user_points(data, line_user_id)
+    with DATA_LOCK:
+        data = load_data()
+        devs = data["bindings"].get(line_user_id, [])
+        result = []
+        for dev_id in devs:
+            m = data["members"].get(dev_id)
+            if m:
+                result.append({
+                    "device_id": dev_id,
+                    "name": m.get("name", "家人"),
+                    "mode": m.get("settings", {}).get("mode", "elder"),
+                    "battery": m.get("battery", 0),
+                    "is_charging": m.get("is_charging", False),
+                    "last_report_time": m.get("last_report_time", "尚未回報"),
+                    "daily_history": m.get("daily_history", [])
+                })
+        pts = get_user_points(data, line_user_id)
+
     return jsonify({"status": "ok", "members": result, "points": pts}), 200
 
 # ==========================================
@@ -225,31 +247,35 @@ def rewards_action():
     p = request.get_json() or {}
     uid = str(p.get("line_user_id", "")).strip()
     action = str(p.get("action", "")).strip()
-    data = load_data()
-    pts = get_user_points(data, uid)
-    now = get_tw_now()
+    if not uid:
+        return jsonify({"status": "error", "message": "請先綁定 LINE 帳號"}), 400
 
-    if action == "redeem":
-        if pts["redeemed_this_month"] >= 5:
-            msg = "本月已達 5 天折抵上限囉！"
-        elif pts["total"] >= 700:
-            pts["total"] -= 700
-            pts["redeemed_this_month"] += 5
-            save_data(data)
-            msg = "🎉 兌換成功！已用 700 點折抵 5 天。"
+    now = get_tw_now()
+    with DATA_LOCK:
+        data = load_data()
+        pts = get_user_points(data, uid)
+
+        if action == "redeem":
+            if pts["redeemed_this_month"] >= 5:
+                msg = "本月已達 5 天折抵上限囉！"
+            elif pts["total"] >= 700:
+                pts["total"] -= 700
+                pts["redeemed_this_month"] += 5
+                save_data(data)
+                msg = "🎉 兌換成功！已用 700 點折抵 5 天。"
+            else:
+                msg = f"目前 {pts['total']} 點，還差 {700 - pts['total']} 點才能兌換 5 天。"
+        elif action == "share":
+            wk = now.strftime("%Y-W%W")
+            if pts.get("last_share_week") == wk:
+                msg = "本週分享獎勵已領取過囉！"
+            else:
+                pts["total"] += 15
+                pts["last_share_week"] = wk
+                save_data(data)
+                msg = "感謝分享！獲得 +15 點聯馨值 💖"
         else:
-            msg = f"目前 {pts['total']} 點，還差 {700 - pts['total']} 點才能兌換 5 天。"
-    elif action == "share":
-        wk = now.strftime("%Y-W%W")
-        if pts.get("last_share_week") == wk:
-            msg = "本週分享獎勵已領取過囉！"
-        else:
-            pts["total"] += 15
-            pts["last_share_week"] = wk
-            save_data(data)
-            msg = "感謝分享！獲得 +15 點聯馨值 💖"
-    else:
-        msg = "未知操作"
+            msg = "未知操作"
 
     return jsonify({"status": "ok", "message": msg, "points": pts}), 200
 
@@ -258,24 +284,26 @@ def rewards_action():
 # ==========================================
 @app.route("/check_inactivity", methods=["GET"])
 def check_inactivity():
-    data = load_data()
     now = get_tw_now()
-    if data.get("pause_until") and now < datetime.strptime(data["pause_until"], "%Y-%m-%d %H:%M:%S"):
-        return jsonify({"status": "paused"}), 200
+    pending_alerts = []
 
-    sent = 0
-    for dev_id, m in data["members"].items():
-        if not m.get("last_report_time"):
-            continue
-        hours = (now - datetime.strptime(m["last_report_time"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
-        if hours >= m["settings"].get("inactivity_hours", 48) and can_send_alert(m, "inactivity", now):
-            push_alert_to_watchers(data, dev_id, f"🔴【聯馨安・緊急預警】{m['name']} 手機已連續 {int(hours)} 小時無回報，請立刻確認狀況！")
-            sent += 1
-    save_data(data)
-    return jsonify({"status": "checked", "alerts_sent": sent}), 200
+    with DATA_LOCK:
+        data = load_data()
+        for dev_id, m in data["members"].items():
+            if not m.get("last_report_time"):
+                continue
+            hours = (now - datetime.strptime(m["last_report_time"], "%Y-%m-%d %H:%M:%S")).total_seconds() / 3600
+            if hours >= m["settings"].get("inactivity_hours", 48) and can_send_alert(m, "inactivity", now):
+                pending_alerts.append((dev_id, f"🔴【聯馨安・緊急預警】{m['name']} 手機已連續 {int(hours)} 小時無回報，請立刻確認狀況！"))
+        save_data(data)
+
+    for dev_id, msg in pending_alerts:
+        push_alert_to_watchers(data, dev_id, msg, now)
+
+    return jsonify({"status": "checked", "alerts_sent": len(pending_alerts)}), 200
 
 # ==========================================
-# 6. LINE Bot Webhook
+# 6. LINE Bot Webhook（完全按個人 User ID 隔離）
 # ==========================================
 @app.route("/callback", methods=["POST"])
 def callback():
@@ -291,62 +319,81 @@ def callback():
 def handle_message(event):
     txt = event.message.text.strip()
     uid = event.source.user_id
-    data = load_data()
     now = get_tw_now()
     today_str = now.strftime("%Y-%m-%d")
 
-    if txt.upper() == "QR":
-        qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=LIANXINAN:{uid}"
-        line_bot_api.reply_message(event.reply_token, [
-            TextSendMessage(text="請在「聯馨安」App 的「綁定」頁面掃描下方 QR 碼即可綁定 LINE 通知！"),
-            ImageSendMessage(original_content_url=qr_url, preview_image_url=qr_url)
-        ])
-        return
+    with DATA_LOCK:
+        data = load_data()
 
-    elif txt.upper() == "ID":
-        reply = f"你的 LINE User ID：\n{uid}"
+        if txt.upper() == "QR":
+            qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=LIANXINAN:{uid}"
+            line_bot_api.reply_message(event.reply_token, [
+                TextSendMessage(text="請在「聯馨安」App 的「綁定」頁面掃描下方 QR 碼即可綁定 LINE 通知！"),
+                ImageSendMessage(original_content_url=qr_url, preview_image_url=qr_url)
+            ])
+            return
 
-    elif txt == "狀態":
-        devs = data["bindings"].get(uid, list(data["members"].keys()))
-        if not devs:
-            reply = "尚未綁定任何家人手機喔！"
-        else:
-            lines = ["【聯馨安・家人最新狀態】"]
-            for d in devs:
-                m = data["members"].get(d)
-                if not m: continue
-                chg = "充電中⚡" if m["is_charging"] else "未充電"
-                h = next((x for x in m["daily_history"] if x["date"] == today_str), {"unlocks": 0, "steps": 0, "screen_minutes": 0})
-                lines.append(f"• {m['name']}：{m['battery']}% ({chg})｜{h['steps']}步｜螢幕{h['screen_minutes']}分")
-            reply = "\n".join(lines)
+        elif txt.upper() == "ID":
+            reply = f"你的專屬 LINE User ID：\n{uid}"
 
-    elif txt.startswith("暫停"):
-        parts = txt.split()
-        days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
-        data["pause_until"] = (now + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        save_data(data)
-        reply = f"已暫停通知 {days} 天。"
+        elif txt == "狀態":
+            # 嚴格隔離：只讀取該用戶自己的綁定清單
+            devs = data["bindings"].get(uid, [])
+            if not devs:
+                reply = "你目前尚未綁定任何家人手機喔！\n請在 App 的「綁定」頁掃描家人手機 QR 碼。"
+            else:
+                lines = ["【聯馨安・我的家人最新狀態】"]
+                found = False
+                for d in devs:
+                    m = data["members"].get(d)
+                    if not m:
+                        continue
+                    found = True
+                    chg = "充電中⚡" if m["is_charging"] else "未充電"
+                    h = next((x for x in m["daily_history"] if x["date"] == today_str), {"unlocks": 0, "steps": 0, "screen_minutes": 0})
+                    lines.append(f"• {m['name']}：{m['battery']}% ({chg})｜{h['steps']}步｜螢幕{h['screen_minutes']}分")
+                reply = "\n".join(lines) if found else "已綁定家人裝置，等待首次回報中。"
 
-    elif txt in ["恢復", "取消暫停"]:
-        data["pause_until"] = None
-        save_data(data)
-        reply = "✅ 已恢復正常通知。"
-
-    elif txt.startswith("設定"):
-        parts = txt.split()
-        if len(parts) == 3 and parts[2].isdigit():
-            val = int(parts[2])
-            for m in data["members"].values():
-                if parts[1] == "電量": m["settings"]["low_battery_threshold"] = val
-                elif parts[1] == "失聯": m["settings"]["inactivity_hours"] = val
-                elif parts[1] == "螢幕": m["settings"]["child_screen_limit_min"] = val
+        elif txt.startswith("暫停"):
+            parts = txt.split()
+            days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 3
+            data["user_pause"][uid] = (now + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
             save_data(data)
-            reply = f"✅ 已更新「{parts[1]}」門檻為 {val}"
-        else:
-            reply = "指令格式：\n• 設定 電量 20\n• 設定 失聯 48\n• 設定 螢幕 240"
+            reply = f"已暫停「你個人」的通知 {days} 天（不影響其他家庭）。"
 
-    else:
-        reply = "常用指令：狀態、QR、ID、暫停 3、恢復、設定"
+        elif txt in ["恢復", "取消暫停"]:
+            data["user_pause"].pop(uid, None)
+            save_data(data)
+            reply = "✅ 已恢復你的正常通知。"
+
+        elif txt.startswith("設定"):
+            parts = txt.split()
+            devs = data["bindings"].get(uid, [])
+            if not devs:
+                reply = "你尚未綁定任何家人手機，無法調整設定喔！"
+            elif len(parts) == 3 and parts[2].isdigit():
+                val = int(parts[2])
+                updated = 0
+                for d in devs:
+                    m = data["members"].get(d)
+                    if not m:
+                        continue
+                    if parts[1] == "電量":
+                        m["settings"]["low_battery_threshold"] = val; updated += 1
+                    elif parts[1] == "失聯":
+                        m["settings"]["inactivity_hours"] = val; updated += 1
+                    elif parts[1] == "螢幕":
+                        m["settings"]["child_screen_limit_min"] = val; updated += 1
+                if updated > 0:
+                    save_data(data)
+                    reply = f"✅ 已更新你所綁定的家人「{parts[1]}」門檻為 {val}"
+                else:
+                    reply = "目前只支援設定：電量、失聯、螢幕"
+            else:
+                reply = "指令格式：\n• 設定 電量 20\n• 設定 失聯 48\n• 設定 螢幕 240"
+
+        else:
+            reply = "常用指令：狀態、QR、ID、暫停 3、恢復、設定"
 
     line_bot_api.reply_message(event.reply_token, TextSendMessage(text=reply))
 
