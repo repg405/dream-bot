@@ -61,7 +61,8 @@ def get_user_points(data, user_id):
         "total": 100,
         "redeemed_this_month": 0,
         "last_month": current_month,
-        "last_share_week": ""
+        "last_share_week": "",
+        "last_checkin_date": ""
     })
     if p.get("last_month") != current_month:
         p["last_month"] = current_month
@@ -124,7 +125,7 @@ def cleanup_expired_codes(data, now):
 
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安（完整設定＋6碼綁定＋90天圖表＋嚴格隱私隔離版）運作中！", 200
+    return "聯馨安（完整 4 分頁＋解綁刪除＋獎勵＋90天圖表＋嚴格隱私隔離版）運作中！", 200
 
 @app.route("/bind_code/create", methods=["POST"])
 def create_bind_code():
@@ -165,9 +166,6 @@ def check_bind_code():
 
     return jsonify({"status": "pending", "bound": False, "message": "尚未收到 LINE 驗證訊息，請先到官方帳號傳送這 6 碼數字"}), 200
 
-# ==========================================
-# 新增：App 設定頁面更新個人通知門檻 API
-# ==========================================
 @app.route("/settings/update", methods=["POST"])
 def update_settings():
     p = request.get_json() or {}
@@ -178,7 +176,7 @@ def update_settings():
     low_bat = p.get("low_battery_threshold")
     inact = p.get("inactivity_hours")
     screen = p.get("child_screen_limit_min")
-    pause_days = p.get("pause_days")  # 0 表示恢復，>0 表示暫停天數
+    pause_days = p.get("pause_days")
 
     now = get_tw_now()
     with DATA_LOCK:
@@ -203,6 +201,45 @@ def update_settings():
         save_data(data)
 
     return jsonify({"status": "ok", "message": "✅ 通知設定已儲存（僅套用在你綁定的家人）"}), 200
+
+@app.route("/unbind_device", methods=["POST"])
+def unbind_device():
+    p = request.get_json() or {}
+    uid = str(p.get("line_user_id", "")).strip()
+    dev_id = str(p.get("device_id", "")).strip()
+    if not uid or not dev_id:
+        return jsonify({"status": "error", "message": "缺少帳號或裝置資訊"}), 400
+
+    with DATA_LOCK:
+        data = load_data()
+        devs = data["bindings"].get(uid, [])
+        if dev_id in devs:
+            devs.remove(dev_id)
+        m = data["members"].get(dev_id)
+        if m and m.get("owner_user_id") == uid:
+            m["owner_user_id"] = ""
+        save_data(data)
+
+    return jsonify({"status": "ok", "message": "✅ 已解除該裝置綁定"}), 200
+
+@app.route("/account/delete", methods=["POST"])
+def delete_account():
+    p = request.get_json() or {}
+    uid = str(p.get("line_user_id", "")).strip()
+    if not uid:
+        return jsonify({"status": "error", "message": "缺少 line_user_id"}), 400
+
+    with DATA_LOCK:
+        data = load_data()
+        data["bindings"].pop(uid, None)
+        data["points"].pop(uid, None)
+        data["user_pause"].pop(uid, None)
+        for m in data["members"].values():
+            if m.get("owner_user_id") == uid:
+                m["owner_user_id"] = ""
+        save_data(data)
+
+    return jsonify({"status": "ok", "message": "✅ 已清除你的帳號與綁定紀錄"}), 200
 
 @app.route("/report", methods=["POST"])
 def receive_report():
@@ -328,14 +365,23 @@ def rewards_action():
     uid = str(p.get("line_user_id", "")).strip()
     action = str(p.get("action", "")).strip()
     if not uid:
-        return jsonify({"status": "error", "message": "請先綁定 LINE 帳號"}), 400
+        return jsonify({"status": "error", "message": "請先到「設定」頁綁定 LINE 帳號"}), 400
 
     now = get_tw_now()
+    today_str = now.strftime("%Y-%m-%d")
     with DATA_LOCK:
         data = load_data()
         pts = get_user_points(data, uid)
 
-        if action == "redeem":
+        if action == "checkin":
+            if pts.get("last_checkin_date") == today_str:
+                msg = "今天已經領過每日互動 +5 點囉，明天再來！"
+            else:
+                pts["total"] += 5
+                pts["last_checkin_date"] = today_str
+                save_data(data)
+                msg = "🎉 簽到成功！獲得每日互動 +5 點聯馨值"
+        elif action == "redeem":
             if pts["redeemed_this_month"] >= 5:
                 msg = "本月已達 5 天折抵上限囉！"
             elif pts["total"] >= 700:
