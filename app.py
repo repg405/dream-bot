@@ -43,7 +43,7 @@ def load_data():
                 data.setdefault("bindings", {})
                 data.setdefault("user_pause", {})
                 data.setdefault("points", {})
-                data.setdefault("bind_codes", {})  # {code: {"line_user_id": ..., "expires_at": ...}}
+                data.setdefault("bind_codes", {})
                 return data
         except Exception:
             pass
@@ -124,11 +124,8 @@ def cleanup_expired_codes(data, now):
 
 @app.route("/", methods=["GET"])
 def home():
-    return "聯馨安（6碼綁定＋90天圖表＋嚴格隱私隔離版）運作中！", 200
+    return "聯馨安（完整設定＋6碼綁定＋90天圖表＋嚴格隱私隔離版）運作中！", 200
 
-# ==========================================
-# 新增：6 碼綁定驗證碼 API
-# ==========================================
 @app.route("/bind_code/create", methods=["POST"])
 def create_bind_code():
     now = get_tw_now()
@@ -162,12 +159,50 @@ def check_bind_code():
             return jsonify({"status": "expired", "bound": False, "message": "綁定碼已過期，請重新產生"}), 200
         uid = info.get("line_user_id", "").strip()
         if uid:
-            # 綁定成功後立即清除驗證碼，避免重複使用
             data["bind_codes"].pop(code, None)
             save_data(data)
             return jsonify({"status": "ok", "bound": True, "line_user_id": uid, "message": "✅ LINE 帳號綁定成功！"}), 200
 
     return jsonify({"status": "pending", "bound": False, "message": "尚未收到 LINE 驗證訊息，請先到官方帳號傳送這 6 碼數字"}), 200
+
+# ==========================================
+# 新增：App 設定頁面更新個人通知門檻 API
+# ==========================================
+@app.route("/settings/update", methods=["POST"])
+def update_settings():
+    p = request.get_json() or {}
+    uid = str(p.get("line_user_id", "")).strip()
+    if not uid:
+        return jsonify({"status": "error", "message": "請先綁定 LINE 帳號"}), 400
+
+    low_bat = p.get("low_battery_threshold")
+    inact = p.get("inactivity_hours")
+    screen = p.get("child_screen_limit_min")
+    pause_days = p.get("pause_days")  # 0 表示恢復，>0 表示暫停天數
+
+    now = get_tw_now()
+    with DATA_LOCK:
+        data = load_data()
+        if pause_days is not None:
+            if int(pause_days) <= 0:
+                data["user_pause"].pop(uid, None)
+            else:
+                data["user_pause"][uid] = (now + timedelta(days=int(pause_days))).strftime("%Y-%m-%d %H:%M:%S")
+
+        devs = data["bindings"].get(uid, [])
+        for d in devs:
+            m = data["members"].get(d)
+            if not m:
+                continue
+            if low_bat is not None:
+                m["settings"]["low_battery_threshold"] = max(5, min(80, int(low_bat)))
+            if inact is not None:
+                m["settings"]["inactivity_hours"] = max(6, min(168, int(inact)))
+            if screen is not None:
+                m["settings"]["child_screen_limit_min"] = max(30, min(720, int(screen)))
+        save_data(data)
+
+    return jsonify({"status": "ok", "message": "✅ 通知設定已儲存（僅套用在你綁定的家人）"}), 200
 
 @app.route("/report", methods=["POST"])
 def receive_report():
@@ -365,7 +400,6 @@ def handle_message(event):
         data = load_data()
         cleanup_expired_codes(data, now)
 
-        # 收到純 6 碼數字時，自動完成綁定
         if len(txt) == 6 and txt.isdigit():
             if txt in data["bind_codes"]:
                 data["bind_codes"][txt]["line_user_id"] = uid
@@ -377,7 +411,7 @@ def handle_message(event):
         elif txt.upper() == "QR":
             qr_url = f"https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=LIANXINAN:{uid}"
             line_bot_api.reply_message(event.reply_token, [
-                TextSendMessage(text="請在「聯馨安」App 的「綁定」頁面掃描下方 QR 碼即可綁定 LINE 通知！"),
+                TextSendMessage(text="請在「聯馨安」App 的「設定」頁面綁定 LINE 通知！"),
                 ImageSendMessage(original_content_url=qr_url, preview_image_url=qr_url)
             ])
             return
@@ -388,7 +422,7 @@ def handle_message(event):
         elif txt == "狀態":
             devs = data["bindings"].get(uid, [])
             if not devs:
-                reply = "你目前尚未綁定任何家人手機喔！\n請在 App 的「綁定」頁掃描家人手機 QR 碼。"
+                reply = "你目前尚未綁定任何家人手機喔！\n請在 App 的「設定」頁掃描家人手機 QR 碼。"
             else:
                 lines = ["【聯馨安・我的家人最新狀態】"]
                 found = False
