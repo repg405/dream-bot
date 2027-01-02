@@ -4,3 +4,4 @@ gunicorn
 requests
 google-auth
 google-genai
+edge-tts
