@@ -2,9 +2,12 @@ import os
 import json
 import base64
 from datetime import datetime
-from flask import request, jsonify
+from flask import Flask, request, jsonify
 from google import genai
 from google.genai import types
+
+# 1. Flask 初始化（一定要在所有 @app.route 之前！）
+app = Flask(__name__)
 
 # 初始化 Gemini 客戶端（自動讀取環境變數 GEMINI_API_KEY）
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
@@ -32,6 +35,10 @@ def check_and_add_usage(user_key: str, feature: str, limit: int):
     record[feature] = used + 1
     ai_usage_log[user_key] = record
     return True, used + 1, limit
+
+@app.route("/", methods=["GET"])
+def health_check():
+    return jsonify({"status": "ok", "message": "聯馨安後端運作中"}), 200
 
 @app.route("/ai/chat", methods=["POST"])
 def ai_chat():
@@ -126,3 +133,7 @@ def ai_scan_doc():
         })
     except Exception as e:
         return jsonify({"status": "error", "message": f"辨識失敗：{str(e)}", "items": []}), 500
+
+# 2. 啟動區塊（一定要留在檔案最下面）
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
