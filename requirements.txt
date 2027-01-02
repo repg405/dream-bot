@@ -3,3 +3,4 @@ line-bot-sdk
 gunicorn
 requests
 google-auth
+google-genai
