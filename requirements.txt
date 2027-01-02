@@ -5,3 +5,4 @@ requests
 google-auth
 google-genai
 edge-tts
+psycopg2-binary
