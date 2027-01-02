@@ -1,27 +1,32 @@
 import os
 import json
 import base64
+import asyncio
+import io
 from datetime import datetime
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_file
 from google import genai
 from google.genai import types
+import edge_tts
 
-# 1. Flask 初始化（一定要在所有 @app.route 之前！）
+# 1. Flask 初始化（一定要在所有 @app.route 之前）
 app = Flask(__name__)
 
 # 初始化 Gemini 客戶端（自動讀取環境變數 GEMINI_API_KEY）
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 gemini_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-# 模型選擇：用 3.5 Flash-Lite 兼顧速度、準確度與超低成本
+# 模型選擇
 GEMINI_MODEL_SCAN = "gemini-3.5-flash-lite"
 GEMINI_MODEL_CHAT = "gemini-3.5-flash-lite"
 
-# 免費版每日用量上限（可依需要調整）
+# 台灣中文自然女聲（其他可選：zh-TW-HsiaoYuNeural、zh-TW-YunJheNeural）
+TTS_VOICE = "zh-TW-HsiaoChenNeural"
+
+# 免費版每日用量上限
 DAILY_CHAT_LIMIT = 10
 DAILY_SCAN_LIMIT = 3
 
-# 簡易記憶體計數器（若重啟會歸零；正式上線可改存進你的資料庫）
 ai_usage_log = {}
 
 def check_and_add_usage(user_key: str, feature: str, limit: int):
@@ -134,6 +139,33 @@ def ai_scan_doc():
     except Exception as e:
         return jsonify({"status": "error", "message": f"辨識失敗：{str(e)}", "items": []}), 500
 
-# 2. 啟動區塊（一定要留在檔案最下面）
+@app.route("/ai/tts", methods=["POST"])
+def ai_tts():
+    data = request.get_json(silent=True) or {}
+    text = (data.get("text") or "").strip()
+    if not text:
+        return jsonify({"status": "error", "message": "文字不能為空"}), 400
+
+    text = text[:300]
+
+    async def synthesize():
+        communicate = edge_tts.Communicate(text, TTS_VOICE, rate="-5%")
+        audio_bytes = bytearray()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                audio_bytes.extend(chunk["data"])
+        return bytes(audio_bytes)
+
+    try:
+        mp3_data = asyncio.run(synthesize())
+        return send_file(
+            io.BytesIO(mp3_data),
+            mimetype="audio/mpeg",
+            as_attachment=False,
+            download_name="reply.mp3"
+        )
+    except Exception as e:
+        return jsonify({"status": "error", "message": f"語音合成失敗：{str(e)}"}), 500
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
